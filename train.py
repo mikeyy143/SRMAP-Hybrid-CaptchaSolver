@@ -10,24 +10,19 @@ CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 CHAR2IDX = {c: i + 1 for i, c in enumerate(CHARS)}
 NUM_CLASSES = len(CHARS) + 1
 
-
 class CaptchaDataset(Dataset):
     def __init__(self, roots):
         self.samples = []
-
         for root in roots:
             df = pd.read_csv(os.path.join(root, "labels.csv"), header=None)
             img_dir = os.path.join(root, "captchas")
-
             for img, label in df.values:
                 label = str(label).strip().upper()
                 if not label or not all(c in CHARS for c in label):
                     continue
-
                 path = os.path.join(img_dir, img)
                 if os.path.exists(path):
                     self.samples.append((path, label))
-
         self.tf = T.Compose([
             T.Grayscale(),
             T.Resize((32, 240)),
@@ -38,99 +33,66 @@ class CaptchaDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, idx):
-        path, label = self.samples[idx]
+    def __getitem__(self, i):
+        path, label = self.samples[i]
         img = self.tf(Image.open(path).convert("L"))
-        target = torch.tensor([CHAR2IDX[c] for c in label], dtype=torch.long)
-        return img, target, len(target)
+        tgt = torch.tensor([CHAR2IDX[c] for c in label], dtype=torch.long)
+        return img, tgt, len(tgt)
 
-
-def collate_fn(batch):
-    imgs, labels, lengths = zip(*batch)
-    return torch.stack(imgs), torch.cat(labels), torch.tensor(lengths)
-
+def collate(b):
+    i, l, ln = zip(*b)
+    return torch.stack(i), torch.cat(l), torch.tensor(ln)
 
 class CRNN(nn.Module):
     def __init__(self):
         super().__init__()
-
         self.cnn = nn.Sequential(
-            nn.Conv2d(1, 64, 3, 1, 1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2),
-
-            nn.Conv2d(64, 128, 3, 1, 1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2),
-
-            nn.Conv2d(128, 256, 3, 1, 1),
-            nn.ReLU(),
-            nn.Conv2d(256, 256, 3, 1, 1),
-            nn.ReLU(),
-            nn.MaxPool2d((2, 1)),
-
-            nn.Conv2d(256, 512, 3, 1, 1),
-            nn.BatchNorm2d(512),
-            nn.ReLU(),
-            nn.MaxPool2d((2, 1))
+            nn.Conv2d(1,64,3,1,1), nn.ReLU(), nn.MaxPool2d(2,2),
+            nn.Conv2d(64,128,3,1,1), nn.ReLU(), nn.MaxPool2d(2,2),
+            nn.Conv2d(128,256,3,1,1), nn.ReLU(),
+            nn.Conv2d(256,256,3,1,1), nn.ReLU(), nn.MaxPool2d((2,1)),
+            nn.Conv2d(256,512,3,1,1), nn.BatchNorm2d(512), nn.ReLU(),
+            nn.MaxPool2d((2,1))
         )
+        self.pool = nn.AdaptiveAvgPool2d((1,None))
+        self.rnn = nn.LSTM(512,256,bidirectional=True,num_layers=2)
+        self.fc = nn.Linear(512,NUM_CLASSES)
 
-        self.pool = nn.AdaptiveAvgPool2d((1, None))
-        self.rnn = nn.LSTM(512, 256, bidirectional=True, num_layers=2)
-        self.fc = nn.Linear(512, NUM_CLASSES)
-
-    def forward(self, x):
-        x = self.cnn(x)
-        x = self.pool(x)
-
-        b, c, _, w = x.size()
-        x = x.view(b, c, w).permute(2, 0, 1)
-
-        x, _ = self.rnn(x)
+    def forward(self,x):
+        x = self.pool(self.cnn(x))
+        b,c,_,w = x.shape
+        x = x.view(b,c,w).permute(2,0,1)
+        x,_ = self.rnn(x)
         return self.fc(x)
 
+if __name__ == "__main__":
+    torch.backends.cudnn.benchmark = True
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
-torch.backends.cudnn.benchmark = True
-device = "cuda" if torch.cuda.is_available() else "cpu"
+    ds = CaptchaDataset(["parent","student"])
+    dl = DataLoader(ds, batch_size=64, shuffle=True, collate_fn=collate, num_workers=0, pin_memory=True)
 
-dataset = CaptchaDataset(["parent", "student"])
-loader = DataLoader(
-    dataset,
-    batch_size=64,
-    shuffle=True,
-    collate_fn=collate_fn
-)
+    model = CRNN().to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    loss_fn = nn.CTCLoss(blank=0, zero_infinity=True)
+    scaler = torch.cuda.amp.GradScaler()
 
-model = CRNN().to(device)
-optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-criterion = nn.CTCLoss(blank=0, zero_infinity=True)
+    for epoch in range(12):
+        model.train()
+        total = 0
+        for imgs, labels, lengths in dl:
+            imgs = imgs.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            opt.zero_grad()
+            with torch.cuda.amp.autocast():
+                out = model(imgs)
+                logp = out.log_softmax(2)
+                in_len = torch.full((imgs.size(0),), logp.size(0), dtype=torch.long, device=device)
+                loss = loss_fn(logp, labels, in_len, lengths)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            total += loss.item()
+        print(f"Epoch {epoch+1} Loss {total:.4f}")
 
-for epoch in range(12):
-    model.train()
-    total_loss = 0
-
-    for imgs, labels, lengths in loader:
-        imgs = imgs.to(device)
-        labels = labels.to(device)
-
-        optimizer.zero_grad()
-
-        outputs = model(imgs)
-        log_probs = outputs.log_softmax(2)
-
-        input_lengths = torch.full(
-            (imgs.size(0),),
-            log_probs.size(0),
-            dtype=torch.long,
-            device=device
-        )
-
-        loss = criterion(log_probs, labels, input_lengths, lengths)
-        loss.backward()
-        optimizer.step()
-
-        total_loss += loss.item()
-
-    print(f"Epoch {epoch + 1} Loss {total_loss:.4f}")
-
-torch.save(model.state_dict(), "captcha_crnn.pth")
+    torch.save(model.state_dict(), "captcha_crnn.pth")
