@@ -1,6 +1,7 @@
 import asyncio
 import torch
 from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import PlainTextResponse
 from PIL import Image
 from torch import nn
 import torchvision.transforms as T
@@ -83,20 +84,23 @@ async def worker():
         finally:
             request_queue.task_done()
 
-@app.post("/captcha")
+@app.post("/captcha", response_class=PlainTextResponse)
 async def predict(file: UploadFile = File(...)):
     if request_queue.full():
         raise HTTPException(status_code=503, detail="busy")
+
     img = Image.open(file.file).convert("L")
     img = tf(img).unsqueeze(0).to(device)
+
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     await request_queue.put((img, future))
+
     try:
         text = await asyncio.wait_for(future, timeout=INFERENCE_TIMEOUT)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="timeout")
-    return {"text": text}
+    return text
 
 if __name__ == "__main__":
-    uvicorn.run("api:app", host="0.0.0.0", port=8000, workers=1, reload=False)
+    uvicorn.run("api:app", host="0.0.0.0", port=6000, workers=1, reload=False)
