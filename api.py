@@ -1,10 +1,10 @@
 import asyncio
-import torch
+import numpy as np
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import PlainTextResponse
 from PIL import Image
-from torch import nn
 import torchvision.transforms as T
+import onnxruntime as ort
 import uvicorn
 
 MAX_QUEUE_SIZE = 64
@@ -12,73 +12,76 @@ INFERENCE_TIMEOUT = 10
 
 CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 IDX2CHAR = {i + 1: c for i, c in enumerate(CHARS)}
-NUM_CLASSES = len(CHARS) + 1
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+TARGET_W = 120
+TARGET_H = 25
 
-class CRNN(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.cnn = nn.Sequential(
-            nn.Conv2d(1,64,3,1,1), nn.ReLU(), nn.MaxPool2d(2,2),
-            nn.Conv2d(64,128,3,1,1), nn.ReLU(), nn.MaxPool2d(2,2),
-            nn.Conv2d(128,256,3,1,1), nn.ReLU(),
-            nn.Conv2d(256,256,3,1,1), nn.ReLU(), nn.MaxPool2d((2,1)),
-            nn.Conv2d(256,512,3,1,1), nn.BatchNorm2d(512), nn.ReLU(),
-            nn.MaxPool2d((2,1))
-        )
-        self.pool = nn.AdaptiveAvgPool2d((1,None))
-        self.rnn = nn.LSTM(512,256,bidirectional=True,num_layers=2)
-        self.fc = nn.Linear(512,NUM_CLASSES)
+# --------------------
+# Crop (EXACT training logic)
+# --------------------
+def crop_captcha(img):
+    w, h = img.size
+    cropped = False
+    if w > TARGET_W or h > TARGET_H:
+        img = img.crop((0, 0, TARGET_W, TARGET_H))
+        cropped = True
+    return img, cropped, (w, h)
 
-    def forward(self, x):
-        x = self.pool(self.cnn(x))
-        b,c,_,w = x.shape
-        x = x.view(b,c,w).permute(2,0,1)
-        x,_ = self.rnn(x)
-        return self.fc(x)
-
-model = CRNN().to(device)
-model.load_state_dict(torch.load("captcha_crnn.pth", map_location=device))
-model.eval()
-
-with torch.no_grad():
-    model(torch.zeros(1,1,32,240).to(device))
-
+# --------------------
+# Transform (MATCH training)
+# --------------------
 tf = T.Compose([
     T.Grayscale(),
-    T.Resize((32,240)),
+    T.Resize((32, 120)),
     T.ToTensor(),
     T.Normalize((0.5,), (0.5,))
 ])
 
-request_queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
+# --------------------
+# ONNX Runtime session
+# --------------------
+session = ort.InferenceSession(
+    "captcha_crnn.onnx",
+    providers=["CPUExecutionProvider"]
+)
 
-app = FastAPI()
-
-def decode(preds):
-    preds = preds.softmax(2).argmax(2).permute(1,0)
+# --------------------
+# Decode
+# --------------------
+def decode(logits):
+    preds = logits.argmax(2).T
     out = []
     for p in preds:
         s, prev = "", 0
-        for c in p.tolist():
+        for c in p:
             if c != prev and c != 0:
                 s += IDX2CHAR[c]
             prev = c
         out.append(s)
     return out
 
+# --------------------
+# FastAPI
+# --------------------
+request_queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
+app = FastAPI()
+
 @app.on_event("startup")
-async def start_worker():
+async def startup():
     asyncio.create_task(worker())
 
 async def worker():
     while True:
         img, future = await request_queue.get()
         try:
-            with torch.no_grad():
-                out = model(img)
-            future.set_result(decode(out)[0])
+            logits = session.run(None, {"input": img})[0]
+            cols = logits.shape[0]
+            text = decode(logits)[0]
+
+            print("=> cnn output columns:", cols)
+            print("=> solved:", text)
+
+            future.set_result(text)
         except Exception as e:
             future.set_exception(e)
         finally:
@@ -90,17 +93,24 @@ async def predict(file: UploadFile = File(...)):
         raise HTTPException(status_code=503, detail="busy")
 
     img = Image.open(file.file).convert("L")
-    img = tf(img).unsqueeze(0).to(device)
+    img, cropped, orig = crop_captcha(img)
+
+    if cropped:
+        print(f"/captcha\n=> image cropped ({orig[0]}x{orig[1]} -> 120x25)")
+    else:
+        print(f"/captcha\n=> image not cropped ({orig[0]}x{orig[1]})")
+
+    img = tf(img).unsqueeze(0).numpy()
+    print("=> image resized to 32x120")
 
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     await request_queue.put((img, future))
 
     try:
-        text = await asyncio.wait_for(future, timeout=INFERENCE_TIMEOUT)
+        return await asyncio.wait_for(future, timeout=INFERENCE_TIMEOUT)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="timeout")
-    return text
 
 if __name__ == "__main__":
-    uvicorn.run("api:app", host="0.0.0.0", port=6000, workers=1, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=6000, workers=1)
